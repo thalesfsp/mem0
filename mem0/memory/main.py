@@ -222,6 +222,28 @@ def _strip_identity_keys(
     return clean
 
 
+# Fork (thalesfsp/mem0): `person` names whom a memory's text is about and was approved for
+# that text only. Before v2.2.1 the fork rebuilt an updated payload from the metadata update()
+# was given, so a `person` the caller left out was dropped; v2.2.1 merges that metadata over
+# the stored payload (#5480), which would carry the tag onto new text. Only `person` keeps
+# the old rule: upstream's tests pin the merge for every other key.
+_PERSON_KEY = "person"
+
+
+def _keeps_stored_person(metadata: Optional[Dict[str, Any]], text_changed: bool) -> bool:
+    """Whether an update carries the stored `person` tag over; the caller pops it otherwise.
+
+    It stays when the caller re-supplies `person` (the merge then writes the caller's value),
+    or when the update neither changes the text nor restates custom metadata: no metadata at
+    all, or only the ``{"expiration_date": ...}`` that update() builds for that argument.
+    """
+    if metadata is not None and _PERSON_KEY in metadata:
+        return True
+    if text_changed:
+        return False
+    return metadata is None or set(metadata) == {"expiration_date"}
+
+
 def _reject_top_level_entity_params(kwargs: Dict[str, Any], method_name: str) -> None:
     """Reject top-level entity parameters - must use filters instead."""
     invalid_keys = ENTITY_PARAMS & set(kwargs.keys())
@@ -2146,6 +2168,8 @@ class Memory(MemoryBase):
         new_metadata = deepcopy(existing_memory.payload)
         if metadata is not None:
             new_metadata.update(_strip_identity_keys(metadata, existing_memory.payload))
+        if not _keeps_stored_person(metadata, text_changed):
+            new_metadata.pop(_PERSON_KEY, None)
 
         new_metadata["data"] = data
         new_metadata["hash"] = hashlib.md5(data.encode()).hexdigest()
@@ -3880,6 +3904,8 @@ class AsyncMemory(MemoryBase):
         new_metadata = deepcopy(existing_memory.payload)
         if metadata is not None:
             new_metadata.update(_strip_identity_keys(metadata, existing_memory.payload))
+        if not _keeps_stored_person(metadata, text_changed):
+            new_metadata.pop(_PERSON_KEY, None)
 
         new_metadata["data"] = data
         new_metadata["hash"] = hashlib.md5(data.encode()).hexdigest()
