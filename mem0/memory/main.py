@@ -4,6 +4,7 @@ import gc
 import hashlib
 import json
 import logging
+import math
 import os
 import time
 import uuid
@@ -80,6 +81,65 @@ warnings.filterwarnings("ignore", category=DeprecationWarning, message=".*swigva
 
 # Initialize logger early for util functions
 logger = logging.getLogger(__name__)
+
+# Cosine similarity (vector store's own score, since the new fact's embedding is
+# reused for the lookup) at or above which a newly extracted fact is treated as a
+# semantic duplicate of an existing memory and skipped on insert. 0.92 is high
+# enough to let related-but-distinct facts through while catching reworded
+# restatements of the same fact (e.g. "X wants Y" vs "X wants Y done").
+# The gate applies to facts extracted by add(infer=True) only: add(infer=False)
+# and procedural memories are stored verbatim, as the caller wrote them.
+NEAR_DUPLICATE_THRESHOLD = 0.92
+
+
+def _near_duplicate_threshold(config):
+    """MemoryConfig.near_duplicate_threshold, or NEAR_DUPLICATE_THRESHOLD when it is unset."""
+    threshold = getattr(config, "near_duplicate_threshold", None)
+    return threshold if isinstance(threshold, (int, float)) and threshold else NEAR_DUPLICATE_THRESHOLD
+
+
+def _near_duplicate_key(text):
+    """A fact with letter case and spacing removed: two facts with the same key say the same thing."""
+    return " ".join(text.split()).casefold()
+
+
+def _cosine_similarity(a, b):
+    dot = sum(x * y for x, y in zip(a, b))
+    norm = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b))
+    return dot / norm if norm else 0.0
+
+
+def _batch_near_duplicate_score(text, vector, kept, threshold):
+    """Score at which ``text`` duplicates a fact already kept from the same add() batch, else None.
+
+    Kept facts are not in the vector store until the batch is persisted, so the store
+    lookup cannot see them. ``kept`` yields (text, vector) pairs; a restatement that
+    differs only in case or spacing scores 1.0.
+    """
+    key = _near_duplicate_key(text)
+    for kept_text, kept_vector in kept:
+        if _near_duplicate_key(kept_text) == key:
+            return 1.0
+        score = _cosine_similarity(vector, kept_vector)
+        if score >= threshold:
+            return score
+    return None
+
+
+def _stored_near_duplicate_score(text, closest, threshold):
+    """Score at which ``text`` duplicates the closest stored memory, else None.
+
+    ``closest`` is the vector store's top-1 search result for the new fact's own
+    embedding; a stored memory that differs only in case or spacing scores 1.0.
+    """
+    for hit in closest or []:
+        if hit.score is not None and hit.score >= threshold:
+            return hit.score
+        payload = getattr(hit, "payload", None)
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(data, str) and _near_duplicate_key(data) == _near_duplicate_key(text):
+            return 1.0
+    return None
 
 
 def _vector_store_list_rows(listed):
@@ -1014,6 +1074,7 @@ class Memory(MemoryBase):
 
         records = []  # (memory_id, text, embedding, payload)
         seen_hashes = set()  # dedup within the current batch
+        near_dup_threshold = _near_duplicate_threshold(self.config)
         for mem in extracted_memories:
             text = mem.get("text")
             if not text or text not in embed_map:
@@ -1024,6 +1085,19 @@ class Memory(MemoryBase):
                 logger.debug(f"Skipping duplicate memory (hash match): {text[:50]}")
                 continue
             seen_hashes.add(mem_hash)
+
+            # Near-duplicate gate: reuse the embedding already computed above (no
+            # second embedding call) to compare against facts already kept from this
+            # batch, then against the closest existing memory in the same scope.
+            near_dup_score = _batch_near_duplicate_score(
+                text, embed_map[text], ((r[1], r[2]) for r in records), near_dup_threshold
+            )
+            if near_dup_score is None:
+                closest = self.vector_store.search(query=text, vectors=embed_map[text], top_k=1, filters=search_filters)
+                near_dup_score = _stored_near_duplicate_score(text, closest, near_dup_threshold)
+            if near_dup_score is not None:
+                logger.debug(f"Skipping near-duplicate memory (score={near_dup_score:.3f}): {text[:50]}")
+                continue
 
             text_lemmatized = lemmatize_for_bm25(text)
 
@@ -2693,6 +2767,7 @@ class AsyncMemory(MemoryBase):
 
         records = []
         seen_hashes = set()
+        near_dup_threshold = _near_duplicate_threshold(self.config)
         for mem in extracted_memories:
             text = mem.get("text")
             if not text or text not in embed_map:
@@ -2703,6 +2778,21 @@ class AsyncMemory(MemoryBase):
                 logger.debug(f"Skipping duplicate memory (hash match, async): {text[:50]}")
                 continue
             seen_hashes.add(mem_hash)
+
+            # Near-duplicate gate: reuse the embedding already computed above (no
+            # second embedding call) to compare against facts already kept from this
+            # batch, then against the closest existing memory in the same scope.
+            near_dup_score = _batch_near_duplicate_score(
+                text, embed_map[text], ((r[1], r[2]) for r in records), near_dup_threshold
+            )
+            if near_dup_score is None:
+                closest = await asyncio.to_thread(
+                    self.vector_store.search, query=text, vectors=embed_map[text], top_k=1, filters=search_filters
+                )
+                near_dup_score = _stored_near_duplicate_score(text, closest, near_dup_threshold)
+            if near_dup_score is not None:
+                logger.debug(f"Skipping near-duplicate memory (score={near_dup_score:.3f}, async): {text[:50]}")
+                continue
 
             text_lemmatized = lemmatize_for_bm25(text)
 

@@ -1,5 +1,7 @@
+import hashlib
 import json
 import logging
+import math
 import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -7,8 +9,9 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
+from mem0.configs.base import MemoryConfig
 from mem0.exceptions import LLMError, VectorStoreError
-from mem0.memory.main import AsyncMemory, Memory
+from mem0.memory.main import NEAR_DUPLICATE_THRESHOLD, AsyncMemory, Memory
 
 
 def _setup_mocks(mocker):
@@ -313,6 +316,13 @@ class TestAsyncAddToVectorStoreErrors:
                 messages=[{"role": "user", "content": "test"}], metadata={}, effective_filters={}, infer=True
             )
         assert isinstance(exc_info.value.__cause__, _ProviderError)
+
+
+def _distinct_embeddings(texts, dim=None):
+    """One unit vector per text, pairwise orthogonal: distinct facts must not embed to the
+    same vector, or the near-duplicate gate rightly collapses them into one."""
+    dim = dim or len(texts)
+    return [[1.0 if j == i else 0.0 for j in range(dim)] for i in range(len(texts))]
 
 
 def _build_memory_instance(mocker, memory_cls):
@@ -1094,7 +1104,7 @@ class TestAddPipelineEntityEmbeddingCountGuard:
         # Memory-text embeddings are well-behaved; entity embeddings come back short.
         if memory_action == "add" and any(t in ("Alice", "Bob") for t in texts):
             return [[0.1] * 10]  # 1 vector for 2 entity texts
-        return [[0.1] * 10 for _ in texts]
+        return _distinct_embeddings(texts, dim=10)
 
     def test_sync_short_entity_embeddings_still_link_valid_entity(self, mock_memory, mocker, caplog):
         mock_memory.llm.generate_response.return_value = (
@@ -1206,7 +1216,7 @@ class TestPartialInsertFailure:
         memory.db.get_last_messages = MagicMock(return_value=[])
         memory.db.save_messages = MagicMock()
         memory.db.batch_add_history = MagicMock()
-        memory.embedding_model.embed_batch = Mock(side_effect=lambda texts, action: [[0.1, 0.2, 0.3] for _ in texts])
+        memory.embedding_model.embed_batch = Mock(side_effect=lambda texts, action: _distinct_embeddings(texts))
         mocker.patch("mem0.memory.main.extract_entities_batch", return_value=[])
         mocker.patch("mem0.memory.main.capture_event")
 
@@ -1282,7 +1292,7 @@ class TestAsyncPartialInsertFailure:
         memory.db.get_last_messages = MagicMock(return_value=[])
         memory.db.save_messages = MagicMock()
         memory.db.batch_add_history = MagicMock()
-        memory.embedding_model.embed_batch = Mock(side_effect=lambda texts, action: [[0.1, 0.2, 0.3] for _ in texts])
+        memory.embedding_model.embed_batch = Mock(side_effect=lambda texts, action: _distinct_embeddings(texts))
         mocker.patch("mem0.memory.main.extract_entities_batch", return_value=[])
         mocker.patch("mem0.memory.main.capture_event")
 
@@ -1333,3 +1343,435 @@ class TestAsyncPartialInsertFailure:
             )
 
         mock_async_memory.db.save_messages.assert_called_once()
+
+
+def _cosine(a, b):
+    dot = sum(x * y for x, y in zip(a, b))
+    return dot / (math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b)))
+
+
+class _CosineVectorStore:
+    """In-memory fake of a cosine-metric vector store (search score = cosine similarity, as
+    with Qdrant's cosine distance). Records every call so a test can see what ran."""
+
+    def __init__(self):
+        self.rows = {}
+        self.calls = []
+
+    def search(self, query, vectors, top_k=5, filters=None):
+        self.calls.append(("search", dict(filters or {})))
+        hits = [
+            SimpleNamespace(id=rid, score=_cosine(vectors, vec), payload=dict(payload))
+            for rid, (vec, payload) in self.rows.items()
+            if all(payload.get(k) == v for k, v in (filters or {}).items())
+        ]
+        return sorted(hits, key=lambda h: h.score, reverse=True)[:top_k]
+
+    def insert(self, vectors, ids, payloads):
+        self.calls.append(("insert", list(ids)))
+        for vec, rid, payload in zip(vectors, ids, payloads):
+            self.rows[rid] = (vec, dict(payload))
+
+    def stored(self):
+        return sorted(payload["data"] for _, payload in self.rows.values())
+
+
+class _TableEmbedder:
+    """Fake embedder with a fixed vector per fact; anything else (the conversation) embeds off-axis."""
+
+    OFF_AXIS = [0.0, 0.0, 0.0, 1.0]
+
+    def __init__(self, table):
+        self.table = table
+
+    def embed(self, text, memory_action=None):
+        return self.table.get(text, self.OFF_AXIS)
+
+    def embed_batch(self, texts, memory_action=None):
+        return [self.embed(t) for t in texts]
+
+
+COFFEE = "User likes coffee"
+COFFEE_REWORDED = "User really enjoys drinking coffee"  # cosine 0.95 with COFFEE: a restatement
+COFFEE_SPACED = "  user LIKES   coffee "  # same fact, different case and spacing
+TEA = "User likes tea"  # cosine 0.80 with COFFEE: related but distinct
+LISBON = "User lives in Lisbon"  # cosine 0.0 with everything else
+FACT_VECTORS = {
+    COFFEE: [1.0, 0.0, 0.0, 0.0],
+    COFFEE_REWORDED: [0.95, 0.3122, 0.0, 0.0],
+    # Orthogonal to COFFEE on purpose: only the case/spacing rule can catch it, whatever the embedder says.
+    COFFEE_SPACED: [0.0, 1.0, 0.0, 0.0],
+    TEA: [0.8, 0.6, 0.0, 0.0],
+    LISBON: [0.0, 0.0, 1.0, 0.0],
+}
+
+
+class TestNearDuplicateGate:
+    """Unit tests for the near-duplicate gate in _add_to_vector_store(infer=True), with the
+    vector store's similarity score stubbed so each edge can be set exactly."""
+
+    NEAR_DUP_FACTS = [
+        "user wants Sonnet 5 at 'high' effort used for executing dev workflow tasks",
+        "user wants execution done with Sonnet 5 at 'high' effort",
+        "user wants task execution to be done with Sonnet 5 at 'high' effort",
+    ]
+
+    def _memory_with_llm_facts(self, mocker, facts, memory_cls=Memory, threshold=None):
+        memory = _build_memory_instance(mocker, memory_cls)
+        memory.config.near_duplicate_threshold = threshold
+        memory.db.get_last_messages.return_value = []
+        memory.embedding_model.embed.return_value = [0.1, 0.2, 0.3]
+        memory.embedding_model.embed_batch.return_value = [[0.1, 0.2, 0.3] for _ in facts]
+        memory.llm.generate_response.return_value = json.dumps({"memory": [{"text": f} for f in facts]})
+        return memory
+
+    @staticmethod
+    def _hit(score, data="an unrelated stored memory"):
+        existing = MagicMock()
+        existing.id = "existing-1"
+        existing.score = score
+        existing.payload = {"data": data, "hash": "unrelated-hash"}
+        return existing
+
+    def _add(self, memory):
+        return memory._add_to_vector_store(
+            messages=[{"role": "user", "content": "use sonnet 5 high effort"}], metadata={}, filters={}, infer=True
+        )
+
+    def test_new_fact_inserts_when_no_near_duplicate(self, mocker):
+        """Happy path: a genuinely new fact with no close match still inserts."""
+        memory = self._memory_with_llm_facts(mocker, ["User likes coffee"])
+        memory.vector_store.search.side_effect = [
+            [],  # Phase 1: no existing memories
+            [],  # near-dup lookup for the new fact: no match
+        ]
+
+        result = self._add(memory)
+
+        assert [r["memory"] for r in result] == ["User likes coffee"]
+        memory.vector_store.insert.assert_called_once()
+
+    def test_near_duplicate_fact_is_rejected(self, mocker):
+        """Bad path: a reworded restatement of an existing memory is rejected and nothing is written."""
+        memory = self._memory_with_llm_facts(mocker, [self.NEAR_DUP_FACTS[1]])
+        memory.vector_store.search.side_effect = [
+            [],  # Phase 1 candidates (unused by the gate itself, only the hash set)
+            [self._hit(NEAR_DUPLICATE_THRESHOLD + 0.03, self.NEAR_DUP_FACTS[0])],
+        ]
+
+        result = self._add(memory)
+
+        assert result == []
+        memory.vector_store.insert.assert_not_called()
+        memory.db.batch_add_history.assert_not_called()
+        memory.db.add_history.assert_not_called()
+
+    def test_exact_duplicate_still_rejected_by_hash_path(self, mocker):
+        """Edge case: an exact-text duplicate is still caught by the MD5 hash gate,
+        and the near-duplicate gate's search is never reached for it."""
+        text = self.NEAR_DUP_FACTS[0]
+        memory = self._memory_with_llm_facts(mocker, [text])
+        existing = self._hit(0.99, text)
+        existing.payload["hash"] = hashlib.md5(text.encode()).hexdigest()
+        # Only ONE vector_store.search call is expected (Phase 1): the hash
+        # match short-circuits before the near-dup gate's own search call.
+        memory.vector_store.search.side_effect = [[existing]]
+
+        result = self._add(memory)
+
+        assert result == []
+        memory.vector_store.insert.assert_not_called()
+        assert memory.vector_store.search.call_count == 1
+
+    def test_similarity_just_below_threshold_still_inserts(self, mocker):
+        """Edge case: a candidate just under the threshold does not block the insert."""
+        memory = self._memory_with_llm_facts(mocker, [self.NEAR_DUP_FACTS[2]])
+        memory.vector_store.search.side_effect = [[], [self._hit(NEAR_DUPLICATE_THRESHOLD - 0.01)]]
+
+        result = self._add(memory)
+
+        assert len(result) == 1
+        memory.vector_store.insert.assert_called_once()
+
+    def test_similarity_exactly_at_threshold_is_rejected(self, mocker):
+        """Edge case: the threshold is inclusive (score >= threshold is a duplicate)."""
+        memory = self._memory_with_llm_facts(mocker, [self.NEAR_DUP_FACTS[2]])
+        memory.vector_store.search.side_effect = [[], [self._hit(NEAR_DUPLICATE_THRESHOLD)]]
+
+        assert self._add(memory) == []
+        memory.vector_store.insert.assert_not_called()
+
+    def test_empty_candidate_set_inserts(self, mocker):
+        """Edge case: an empty near-dup search result (e.g. first memory ever) inserts."""
+        memory = self._memory_with_llm_facts(mocker, ["User lives in Miami"])
+        memory.vector_store.search.side_effect = [[], []]
+
+        result = self._add(memory)
+
+        assert len(result) == 1
+        memory.vector_store.insert.assert_called_once()
+
+    def test_unscored_candidate_does_not_block(self, mocker):
+        """Edge case: a store that returns no score for a different fact cannot block the insert."""
+        memory = self._memory_with_llm_facts(mocker, ["User lives in Miami"])
+        memory.vector_store.search.side_effect = [[], [self._hit(None)]]
+
+        assert len(self._add(memory)) == 1
+
+    @pytest.mark.parametrize(
+        "threshold, score, inserted",
+        [
+            (None, NEAR_DUPLICATE_THRESHOLD, False),  # unset: the default applies
+            (None, NEAR_DUPLICATE_THRESHOLD - 0.001, True),
+            (0.80, 0.85, False),  # a lower configured threshold rejects more
+            (0.99, 0.95, True),  # a higher configured threshold rejects less
+            (0.0, NEAR_DUPLICATE_THRESHOLD, False),  # 0 does not disable the gate: it means "unset"
+            (1.01, 1.0, True),  # above 1.0 no cosine score can reach it: the similarity gate is off
+        ],
+    )
+    def test_configured_threshold(self, mocker, threshold, score, inserted):
+        memory = self._memory_with_llm_facts(mocker, ["User lives in Miami"], threshold=threshold)
+        memory.vector_store.search.side_effect = [[], [self._hit(score)]]
+
+        result = self._add(memory)
+
+        assert (len(result) == 1) is inserted
+        assert memory.vector_store.insert.called is inserted
+
+    def test_threshold_is_read_from_a_real_memory_config(self, mocker):
+        """The gate reads MemoryConfig.near_duplicate_threshold by that exact name (the field
+        the installed mem0-server sets), not only an attribute a mock happens to have."""
+        memory = self._memory_with_llm_facts(mocker, ["User lives in Miami"])
+        memory.config = MemoryConfig(near_duplicate_threshold=0.80)
+        memory.vector_store.search.side_effect = [[], [self._hit(0.85)]]
+
+        assert self._add(memory) == []
+        memory.vector_store.insert.assert_not_called()
+
+    def test_lookup_reuses_the_fact_embedding_within_the_same_scope(self, mocker):
+        """The lookup searches with the fact's own embedding, top-1, inside the caller's scope,
+        and costs no extra embedding call."""
+        memory = self._memory_with_llm_facts(mocker, ["User lives in Miami"])
+        memory.embedding_model.embed_batch.return_value = [[0.4, 0.5, 0.6]]
+        memory.vector_store.search.side_effect = [[], []]
+
+        memory._add_to_vector_store(
+            messages=[{"role": "user", "content": "I live in Miami"}],
+            metadata={"user_id": "u1"},
+            filters={"user_id": "u1", "run_id": "r1"},
+            infer=True,
+        )
+
+        lookup = memory.vector_store.search.call_args_list[1].kwargs
+        assert lookup == {
+            "query": "User lives in Miami",
+            "vectors": [0.4, 0.5, 0.6],
+            "top_k": 1,
+            "filters": {"user_id": "u1", "run_id": "r1"},
+        }
+        assert memory.embedding_model.embed.call_count == 1  # Phase 1 only
+
+    @pytest.mark.asyncio
+    async def test_async_near_duplicate_fact_is_rejected(self, mocker):
+        """The async _add_to_vector_store() path enforces the same near-dup gate."""
+        memory = self._memory_with_llm_facts(mocker, [self.NEAR_DUP_FACTS[2]], memory_cls=AsyncMemory)
+        memory.vector_store.search.side_effect = [[], [self._hit(NEAR_DUPLICATE_THRESHOLD + 0.01)]]
+
+        result = await memory._add_to_vector_store(
+            messages=[{"role": "user", "content": "use sonnet 5 high effort"}],
+            metadata={},
+            effective_filters={},
+            infer=True,
+        )
+
+        assert result == []
+        memory.vector_store.insert.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_async_similarity_exactly_at_threshold_is_rejected(self, mocker):
+        memory = self._memory_with_llm_facts(mocker, [self.NEAR_DUP_FACTS[2]], memory_cls=AsyncMemory)
+        memory.vector_store.search.side_effect = [[], [self._hit(NEAR_DUPLICATE_THRESHOLD)]]
+
+        result = await memory._add_to_vector_store(
+            messages=[{"role": "user", "content": "x"}], metadata={}, effective_filters={}, infer=True
+        )
+
+        assert result == []
+        memory.vector_store.insert.assert_not_called()
+
+
+class TestNearDuplicateGateEndToEnd:
+    """The gate through the public add() API, over a stateful cosine-metric fake store, so a
+    duplicate has to get past everything a real call goes through."""
+
+    def _memory(self, mocker, memory_cls, threshold=None):
+        memory = _build_memory_instance(mocker, memory_cls)
+        mocker.patch("mem0.memory.telemetry.MEM0_TELEMETRY", False)
+        mocker.patch("mem0.memory.main.capture_event")
+        mocker.patch("mem0.memory.main.extract_entities_batch", return_value=[])
+        memory.config.near_duplicate_threshold = threshold
+        memory.config.llm.config = {}
+        memory.custom_instructions = None
+        memory.db.get_last_messages.return_value = []
+        memory.vector_store = _CosineVectorStore()
+        memory.embedding_model = _TableEmbedder(FACT_VECTORS)
+        return memory
+
+    @staticmethod
+    def _extracts(memory, *batches):
+        memory.llm.generate_response.side_effect = [
+            json.dumps({"memory": [{"text": text} for text in batch]}) for batch in batches
+        ]
+
+    def test_reworded_fact_is_rejected(self, mocker):
+        memory = self._memory(mocker, Memory)
+        self._extracts(memory, [COFFEE], [COFFEE_REWORDED])
+
+        first = memory.add("I like coffee", user_id="u1")
+        second = memory.add("I really enjoy drinking coffee", user_id="u1")
+
+        assert [r["memory"] for r in first["results"]] == [COFFEE]
+        assert second == {"results": []}
+        assert memory.vector_store.stored() == [COFFEE]
+
+    def test_related_but_distinct_fact_is_kept(self, mocker):
+        memory = self._memory(mocker, Memory)
+        self._extracts(memory, [COFFEE], [TEA])
+
+        memory.add("I like coffee", user_id="u1")
+        second = memory.add("I like tea", user_id="u1")
+
+        assert [r["memory"] for r in second["results"]] == [TEA]
+        assert memory.vector_store.stored() == sorted([COFFEE, TEA])
+
+    def test_duplicate_in_another_scope_is_kept(self, mocker):
+        """The lookup is scoped: the same fact for a different user is not a duplicate."""
+        memory = self._memory(mocker, Memory)
+        self._extracts(memory, [COFFEE], [COFFEE_REWORDED])
+
+        memory.add("I like coffee", user_id="u1")
+        memory.add("I really enjoy drinking coffee", user_id="u2")
+
+        assert memory.vector_store.stored() == sorted([COFFEE, COFFEE_REWORDED])
+
+    def test_near_duplicates_in_one_batch_keep_only_the_first(self, mocker):
+        """Facts extracted by one add() are not in the store until the batch is persisted,
+        so the store lookup alone would let a restatement in the same batch through."""
+        memory = self._memory(mocker, Memory)
+        self._extracts(memory, [COFFEE, COFFEE_REWORDED, LISBON])
+
+        result = memory.add("I like coffee, I really enjoy it, and I live in Lisbon", user_id="u1")
+
+        assert [r["memory"] for r in result["results"]] == [COFFEE, LISBON]
+        assert memory.vector_store.stored() == sorted([COFFEE, LISBON])
+
+    def test_case_and_spacing_variant_of_a_stored_fact_is_rejected(self, mocker):
+        memory = self._memory(mocker, Memory)
+        self._extracts(memory, [COFFEE], [COFFEE_SPACED])
+
+        memory.add("I like coffee", user_id="u1")
+        second = memory.add("I LIKE coffee", user_id="u1")
+
+        assert second == {"results": []}
+        assert memory.vector_store.stored() == [COFFEE]
+
+    def test_case_and_spacing_variant_in_one_batch_is_rejected(self, mocker):
+        memory = self._memory(mocker, Memory)
+        self._extracts(memory, [COFFEE, COFFEE_SPACED])
+
+        memory.add("I like coffee. I LIKE coffee.", user_id="u1")
+
+        assert memory.vector_store.stored() == [COFFEE]
+
+    def test_per_record_insert_fallback_cannot_store_a_rejected_duplicate(self, mocker):
+        """When the batch insert fails, records are retried one by one; a rejected duplicate
+        is never among them."""
+        memory = self._memory(mocker, Memory)
+        self._extracts(memory, [COFFEE], [COFFEE_REWORDED, LISBON, TEA])
+        memory.add("I like coffee", user_id="u1")
+        real_insert = memory.vector_store.insert
+
+        def batch_rejecting_insert(vectors, ids, payloads):
+            if len(ids) > 1:
+                raise RuntimeError("batch insert rejected")
+            return real_insert(vectors=vectors, ids=ids, payloads=payloads)
+
+        memory.vector_store.insert = batch_rejecting_insert
+        result = memory.add("I really enjoy coffee, I live in Lisbon, and I like tea", user_id="u1")
+
+        assert sorted(r["memory"] for r in result["results"]) == sorted([LISBON, TEA])
+        assert memory.vector_store.stored() == sorted([COFFEE, LISBON, TEA])
+
+    def test_infer_false_stores_verbatim_without_the_gate(self, mocker):
+        """Contract: add(infer=False) stores each message exactly as written and never searches,
+        even when it restates a stored fact. The installed mem0-server relies on this for
+        reviewed writes (its test_e14_person_rules T19a asserts a lone insert call)."""
+        memory = self._memory(mocker, Memory)
+        self._extracts(memory, [COFFEE])
+        memory.add("I like coffee", user_id="u1")
+        memory.vector_store.calls.clear()
+
+        result = memory.add(COFFEE_REWORDED, user_id="u1", infer=False)
+
+        assert [r["memory"] for r in result["results"]] == [COFFEE_REWORDED]
+        assert [call[0] for call in memory.vector_store.calls] == ["insert"]
+        assert memory.vector_store.stored() == sorted([COFFEE, COFFEE_REWORDED])
+
+    @pytest.mark.asyncio
+    async def test_async_reworded_fact_is_rejected(self, mocker):
+        memory = self._memory(mocker, AsyncMemory)
+        self._extracts(memory, [COFFEE], [COFFEE_REWORDED])
+
+        await memory.add("I like coffee", user_id="u1")
+        second = await memory.add("I really enjoy drinking coffee", user_id="u1")
+
+        assert second == {"results": []}
+        assert memory.vector_store.stored() == [COFFEE]
+
+    @pytest.mark.asyncio
+    async def test_async_related_but_distinct_fact_is_kept(self, mocker):
+        memory = self._memory(mocker, AsyncMemory)
+        self._extracts(memory, [COFFEE], [TEA])
+
+        await memory.add("I like coffee", user_id="u1")
+        await memory.add("I like tea", user_id="u1")
+
+        assert memory.vector_store.stored() == sorted([COFFEE, TEA])
+
+    @pytest.mark.asyncio
+    async def test_async_near_duplicates_in_one_batch_keep_only_the_first(self, mocker):
+        memory = self._memory(mocker, AsyncMemory)
+        self._extracts(memory, [COFFEE, COFFEE_REWORDED, LISBON])
+
+        await memory.add("I like coffee, I really enjoy it, and I live in Lisbon", user_id="u1")
+
+        assert memory.vector_store.stored() == sorted([COFFEE, LISBON])
+
+    @pytest.mark.asyncio
+    async def test_async_case_and_spacing_variant_is_rejected(self, mocker):
+        memory = self._memory(mocker, AsyncMemory)
+        self._extracts(memory, [COFFEE], [COFFEE_SPACED])
+
+        await memory.add("I like coffee", user_id="u1")
+        await memory.add("I LIKE coffee", user_id="u1")
+
+        assert memory.vector_store.stored() == [COFFEE]
+
+    @pytest.mark.asyncio
+    async def test_async_infer_false_stores_verbatim_without_the_gate(self, mocker):
+        memory = self._memory(mocker, AsyncMemory)
+        self._extracts(memory, [COFFEE])
+        await memory.add("I like coffee", user_id="u1")
+        memory.vector_store.calls.clear()
+
+        await memory.add(COFFEE_REWORDED, user_id="u1", infer=False)
+
+        assert [call[0] for call in memory.vector_store.calls] == ["insert"]
+        assert memory.vector_store.stored() == sorted([COFFEE, COFFEE_REWORDED])
+
+
+def test_near_duplicate_config_contract():
+    """mem0-server depends on this field name, its unset default and the 0.92 fallback."""
+    assert NEAR_DUPLICATE_THRESHOLD == 0.92
+    assert MemoryConfig().near_duplicate_threshold is None
+    assert MemoryConfig(near_duplicate_threshold=0.85).near_duplicate_threshold == 0.85
