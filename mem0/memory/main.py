@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import math
+import numbers
 import os
 import time
 import uuid
@@ -126,20 +127,51 @@ def _batch_near_duplicate_score(text, vector, kept, threshold):
     return None
 
 
+def _hit_field(hit, name):
+    """A search hit's attribute, or its key when the store returned a dict."""
+    return hit.get(name) if isinstance(hit, dict) else getattr(hit, name, None)
+
+
+def _usable_score(hit):
+    """The hit's similarity as a finite real number, else None (missing, NaN, a string, a bool)."""
+    score = _hit_field(hit, "score")
+    if isinstance(score, bool) or not isinstance(score, numbers.Real) or not math.isfinite(score):
+        return None
+    return score
+
+
 def _stored_near_duplicate_score(text, closest, threshold):
     """Score at which ``text`` duplicates the closest stored memory, else None.
 
     ``closest`` is the vector store's top-1 search result for the new fact's own
     embedding; a stored memory that differs only in case or spacing scores 1.0.
+    A hit with no usable score is matched on that text rule alone.
     """
     for hit in closest or []:
-        if hit.score is not None and hit.score >= threshold:
-            return hit.score
-        payload = getattr(hit, "payload", None)
+        score = _usable_score(hit)
+        if score is not None and score >= threshold:
+            return score
+        payload = _hit_field(hit, "payload")
         data = payload.get("data") if isinstance(payload, dict) else None
         if isinstance(data, str) and _near_duplicate_key(data) == _near_duplicate_key(text):
             return 1.0
     return None
+
+
+def _near_duplicate_filters(metadata, filters):
+    """The near-duplicate lookup's filters, or None to skip the gate for this add().
+
+    The lookup never runs wider than the scope the new fact is stored under (``metadata``'s
+    ``user_id``/``agent_id``/``run_id``). It is skipped, and the fact inserted as upstream
+    would, when the lookup's filters differ from that scope (an id dropped, missing, added or
+    different) or an id is not a plain value: ``"*"`` makes the vector stores match any value.
+    """
+    keys = [k for k in ("user_id", "agent_id", "run_id") if k in metadata or k in filters]
+    scope = {k: metadata.get(k) for k in keys}
+    lookup = {k: filters.get(k) for k in keys}
+    if scope != lookup or any(not isinstance(v, str) or not v or v == "*" for v in scope.values()):
+        return None
+    return scope
 
 
 def _vector_store_list_rows(listed):
@@ -1098,6 +1130,7 @@ class Memory(MemoryBase):
         records = []  # (memory_id, text, embedding, payload)
         seen_hashes = set()  # dedup within the current batch
         near_dup_threshold = _near_duplicate_threshold(self.config)
+        near_dup_filters = _near_duplicate_filters(metadata, filters)
         for mem in extracted_memories:
             text = mem.get("text")
             if not text or text not in embed_map:
@@ -1111,12 +1144,17 @@ class Memory(MemoryBase):
 
             # Near-duplicate gate: reuse the embedding already computed above (no
             # second embedding call) to compare against facts already kept from this
-            # batch, then against the closest existing memory in the same scope.
-            near_dup_score = _batch_near_duplicate_score(
-                text, embed_map[text], ((r[1], r[2]) for r in records), near_dup_threshold
-            )
-            if near_dup_score is None:
-                closest = self.vector_store.search(query=text, vectors=embed_map[text], top_k=1, filters=search_filters)
+            # batch, then against the closest existing memory in exactly the fact's own
+            # scope. Skipped for the whole add() when that scope cannot be searched exactly.
+            near_dup_score = None
+            if near_dup_filters is not None:
+                near_dup_score = _batch_near_duplicate_score(
+                    text, embed_map[text], ((r[1], r[2]) for r in records), near_dup_threshold
+                )
+            if near_dup_filters is not None and near_dup_score is None:
+                closest = self.vector_store.search(
+                    query=text, vectors=embed_map[text], top_k=1, filters=near_dup_filters
+                )
                 near_dup_score = _stored_near_duplicate_score(text, closest, near_dup_threshold)
             if near_dup_score is not None:
                 logger.debug(f"Skipping near-duplicate memory (score={near_dup_score:.3f}): {text[:50]}")
@@ -2798,6 +2836,7 @@ class AsyncMemory(MemoryBase):
         records = []
         seen_hashes = set()
         near_dup_threshold = _near_duplicate_threshold(self.config)
+        near_dup_filters = _near_duplicate_filters(metadata, effective_filters)
         for mem in extracted_memories:
             text = mem.get("text")
             if not text or text not in embed_map:
@@ -2811,13 +2850,16 @@ class AsyncMemory(MemoryBase):
 
             # Near-duplicate gate: reuse the embedding already computed above (no
             # second embedding call) to compare against facts already kept from this
-            # batch, then against the closest existing memory in the same scope.
-            near_dup_score = _batch_near_duplicate_score(
-                text, embed_map[text], ((r[1], r[2]) for r in records), near_dup_threshold
-            )
-            if near_dup_score is None:
+            # batch, then against the closest existing memory in exactly the fact's own
+            # scope. Skipped for the whole add() when that scope cannot be searched exactly.
+            near_dup_score = None
+            if near_dup_filters is not None:
+                near_dup_score = _batch_near_duplicate_score(
+                    text, embed_map[text], ((r[1], r[2]) for r in records), near_dup_threshold
+                )
+            if near_dup_filters is not None and near_dup_score is None:
                 closest = await asyncio.to_thread(
-                    self.vector_store.search, query=text, vectors=embed_map[text], top_k=1, filters=search_filters
+                    self.vector_store.search, query=text, vectors=embed_map[text], top_k=1, filters=near_dup_filters
                 )
                 near_dup_score = _stored_near_duplicate_score(text, closest, near_dup_threshold)
             if near_dup_score is not None:

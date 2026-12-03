@@ -19,6 +19,15 @@ reformat commit is not carried.
   persisted.
 - A fact that differs from the closest stored memory, or from an earlier batch member, only
   in letter case or spacing is skipped whatever the embedder scores it.
+- The lookup never runs wider than the exact scope the fact is stored under (parent's
+  contract, 3 Dec 2026). Its filters are that scope; when a scope id is `"*"` (Qdrant,
+  pgvector, Chroma, Milvus, OpenSearch and OracleDB then match any value, so `user_id="*"`
+  would compare against every user) or the filters differ from the stored scope (an id
+  dropped, missing, added or different), the gate is skipped for that `add()`, in-batch
+  check included, and the facts are inserted as upstream would.
+- A hit with no usable score (missing, `None`, NaN, infinite, a string, a bool) counts as
+  unscored: only the case-and-spacing rule can make it a duplicate, and nothing raises. A
+  dict hit is read by key (`score`, `payload`).
 
 ## Not gated, on purpose
 

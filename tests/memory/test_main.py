@@ -1360,10 +1360,12 @@ class _CosineVectorStore:
 
     def search(self, query, vectors, top_k=5, filters=None):
         self.calls.append(("search", dict(filters or {})))
+        # "*" matches any value, as the Qdrant, pgvector, Chroma, Milvus, OpenSearch and
+        # OracleDB stores treat it (e.g. mem0/vector_stores/qdrant.py `_build_field_condition`).
         hits = [
             SimpleNamespace(id=rid, score=_cosine(vectors, vec), payload=dict(payload))
             for rid, (vec, payload) in self.rows.items()
-            if all(payload.get(k) == v for k, v in (filters or {}).items())
+            if all(v == "*" or payload.get(k) == v for k, v in (filters or {}).items())
         ]
         return sorted(hits, key=lambda h: h.score, reverse=True)[:top_k]
 
@@ -1557,7 +1559,7 @@ class TestNearDuplicateGate:
 
         memory._add_to_vector_store(
             messages=[{"role": "user", "content": "I live in Miami"}],
-            metadata={"user_id": "u1"},
+            metadata={"user_id": "u1", "run_id": "r1"},
             filters={"user_id": "u1", "run_id": "r1"},
             infer=True,
         )
@@ -1775,3 +1777,222 @@ def test_near_duplicate_config_contract():
     assert NEAR_DUPLICATE_THRESHOLD == 0.92
     assert MemoryConfig().near_duplicate_threshold is None
     assert MemoryConfig(near_duplicate_threshold=0.85).near_duplicate_threshold == 0.85
+
+
+class TestNearDuplicateGateScope:
+    """The near-duplicate lookup never runs wider than the exact scope the fact is stored under.
+    When a scope id is a wildcard, or would be dropped from the lookup's filters, the gate is
+    skipped for that add and the fact is inserted as upstream v2.2.1 would."""
+
+    _memory = TestNearDuplicateGateEndToEnd._memory
+    _extracts = staticmethod(TestNearDuplicateGateEndToEnd._extracts)
+
+    @staticmethod
+    async def _call(result):
+        return await result if hasattr(result, "__await__") else result
+
+    @pytest.mark.parametrize("memory_cls", [Memory, AsyncMemory], ids=["sync", "async"])
+    @pytest.mark.asyncio
+    async def test_wildcard_user_is_not_compared_with_another_users_memory(self, mocker, memory_cls):
+        memory = self._memory(mocker, memory_cls)
+        self._extracts(memory, [COFFEE], [COFFEE_REWORDED])
+
+        await self._call(memory.add("I like coffee", user_id="u1"))
+        second = await self._call(memory.add("I really enjoy drinking coffee", user_id="*"))
+
+        assert [r["memory"] for r in second["results"]] == [COFFEE_REWORDED]
+        assert memory.vector_store.stored() == sorted([COFFEE, COFFEE_REWORDED])
+
+    @pytest.mark.parametrize(
+        "scope",
+        [
+            {"user_id": "u1", "agent_id": "*"},
+            {"user_id": "u1", "run_id": "*"},
+            {"user_id": "u1", "agent_id": "a1", "run_id": "*"},
+            {"agent_id": "*"},
+            {"run_id": "*"},
+        ],
+        ids=["agent-wildcard", "run-wildcard", "run-wildcard-full", "agent-wildcard-only", "run-wildcard-only"],
+    )
+    @pytest.mark.parametrize("memory_cls", [Memory, AsyncMemory], ids=["sync", "async"])
+    @pytest.mark.asyncio
+    async def test_wildcard_in_any_scope_id_skips_the_gate(self, mocker, memory_cls, scope):
+        memory = self._memory(mocker, memory_cls)
+        self._extracts(memory, [COFFEE], [COFFEE_REWORDED])
+
+        await self._call(memory.add("I like coffee", user_id="u1", agent_id="a1", run_id="r1"))
+        second = await self._call(memory.add("I really enjoy drinking coffee", **scope))
+
+        assert [r["memory"] for r in second["results"]] == [COFFEE_REWORDED]
+        assert memory.vector_store.stored() == sorted([COFFEE, COFFEE_REWORDED])
+
+    @pytest.mark.parametrize("memory_cls", [Memory, AsyncMemory], ids=["sync", "async"])
+    @pytest.mark.asyncio
+    async def test_wildcard_skips_the_in_batch_check_too(self, mocker, memory_cls):
+        """Skipped means skipped for the whole add: the batch is inserted as upstream would."""
+        memory = self._memory(mocker, memory_cls)
+        self._extracts(memory, [COFFEE, COFFEE_REWORDED])
+
+        await self._call(memory.add("I like coffee, I really enjoy it", user_id="*"))
+
+        assert memory.vector_store.stored() == sorted([COFFEE, COFFEE_REWORDED])
+        # Phase 1 is the only search: the gate never looked anything up.
+        assert [c for c in memory.vector_store.calls if c[0] == "search"] == [("search", {"user_id": "*"})]
+
+    @pytest.mark.parametrize("memory_cls", [Memory, AsyncMemory], ids=["sync", "async"])
+    @pytest.mark.asyncio
+    async def test_exact_multi_id_scope_is_still_gated(self, mocker, memory_cls):
+        """Control: with every id concrete the gate runs, on exactly the fact's own scope."""
+        memory = self._memory(mocker, memory_cls)
+        self._extracts(memory, [COFFEE], [COFFEE_REWORDED])
+
+        await self._call(memory.add("I like coffee", user_id="u1", agent_id="a1", run_id="r1"))
+        second = await self._call(
+            memory.add("I really enjoy drinking coffee", user_id="u1", agent_id="a1", run_id="r1")
+        )
+
+        assert second == {"results": []}
+        assert memory.vector_store.stored() == [COFFEE]
+        lookups = [c[1] for c in memory.vector_store.calls if c[0] == "search"]
+        assert lookups[-1] == {"user_id": "u1", "agent_id": "a1", "run_id": "r1"}
+
+    @pytest.mark.parametrize("memory_cls", [Memory, AsyncMemory], ids=["sync", "async"])
+    @pytest.mark.asyncio
+    async def test_none_scope_id_is_left_out_and_the_gate_runs_on_the_ids_given(self, mocker, memory_cls):
+        memory = self._memory(mocker, memory_cls)
+        self._extracts(memory, [COFFEE], [COFFEE_REWORDED])
+
+        await self._call(memory.add("I like coffee", user_id="u1"))
+        second = await self._call(memory.add("I really enjoy drinking coffee", user_id="u1", agent_id=None))
+
+        assert second == {"results": []}
+        assert memory.vector_store.stored() == [COFFEE]
+
+    @pytest.mark.parametrize("empty", ["", "   "])
+    @pytest.mark.parametrize("memory_cls", [Memory, AsyncMemory], ids=["sync", "async"])
+    @pytest.mark.asyncio
+    async def test_empty_scope_id_is_rejected_before_any_lookup(self, mocker, memory_cls, empty):
+        memory = self._memory(mocker, memory_cls)
+        self._extracts(memory, [COFFEE], [COFFEE_REWORDED])
+        await self._call(memory.add("I like coffee", user_id="u1"))
+        memory.vector_store.calls.clear()
+
+        with pytest.raises(ValueError, match="agent_id"):
+            await self._call(memory.add("I really enjoy drinking coffee", user_id="u1", agent_id=empty))
+
+        assert memory.vector_store.calls == []
+        assert memory.vector_store.stored() == [COFFEE]
+
+    @pytest.mark.parametrize(
+        "metadata, filters",
+        [
+            ({"user_id": "u1", "agent_id": ""}, {"user_id": "u1", "agent_id": ""}),  # "" dropped from the lookup
+            ({"user_id": "u1", "agent_id": None}, {"user_id": "u1"}),  # a None id the lookup cannot express
+            ({"user_id": "u1", "agent_id": "a1"}, {"user_id": "u1"}),  # stored id missing from the filters
+            ({"user_id": "u1"}, {"user_id": "u1", "agent_id": "a2"}),  # filters wider than the stored scope
+            ({"user_id": "u2"}, {"user_id": "u1"}),  # filters built for another scope
+        ],
+        ids=["empty-dropped", "none-dropped", "id-missing-from-filters", "extra-filter-id", "other-user"],
+    )
+    @pytest.mark.parametrize("memory_cls", [Memory, AsyncMemory], ids=["sync", "async"])
+    @pytest.mark.asyncio
+    async def test_filters_that_differ_from_the_stored_scope_skip_the_gate(
+        self, mocker, memory_cls, metadata, filters
+    ):
+        """A caller of _add_to_vector_store whose filters do not equal the scope the fact is
+        stored under (an id dropped, missing, added or different) gets no gate."""
+        memory = self._memory(mocker, memory_cls)
+        self._extracts(memory, [COFFEE], [COFFEE_REWORDED])
+        await self._call(memory.add("I like coffee", user_id="u1"))
+        memory.vector_store.rows["seed-a2"] = (FACT_VECTORS[COFFEE], {"data": "x", "user_id": "u1", "agent_id": "a2"})
+
+        added = await self._call(
+            memory._add_to_vector_store(
+                [{"role": "user", "content": "I really enjoy drinking coffee"}], metadata, filters, True
+            )
+        )
+
+        assert [r["memory"] for r in added] == [COFFEE_REWORDED]
+        assert COFFEE_REWORDED in memory.vector_store.stored()
+
+
+@pytest.mark.parametrize("memory_cls", [Memory, AsyncMemory], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_wildcard_user_on_a_real_qdrant_is_not_compared_with_another_users_memory(mocker, memory_cls):
+    """The reviewer's case on the real Qdrant wrapper (in-memory client): `user_id="*"` turns
+    into no user condition at mem0/vector_stores/qdrant.py `_build_field_condition`."""
+    qdrant_client = pytest.importorskip("qdrant_client")
+    from mem0.vector_stores.qdrant import Qdrant
+
+    memory = TestNearDuplicateGateEndToEnd()._memory(mocker, memory_cls)
+    store = Qdrant(
+        collection_name="neardup_scope", embedding_model_dims=4, client=qdrant_client.QdrantClient(location=":memory:")
+    )
+    store._bm25_encoder = False  # BM25 off: the fastembed model would be downloaded otherwise
+    memory.vector_store = store
+    TestNearDuplicateGateEndToEnd._extracts(memory, [COFFEE], [COFFEE_REWORDED])
+
+    first = memory.add("I like coffee", user_id="u1")
+    first = await first if hasattr(first, "__await__") else first
+    second = memory.add("I really enjoy drinking coffee", user_id="*")
+    second = await second if hasattr(second, "__await__") else second
+
+    assert [r["memory"] for r in second["results"]] == [COFFEE_REWORDED]
+    stored = sorted(p.payload["data"] for p in store.client.scroll("neardup_scope", limit=10)[0])
+    assert stored == sorted([COFFEE, COFFEE_REWORDED])
+
+
+_MIAMI = "User lives in Miami"
+_MIAMI_SPACED = "  user LIVES in   miami "
+_UNRELATED = "an unrelated stored memory"
+# case id -> (top hit the store returns for the lookup, whether the fact is inserted)
+_UNUSABLE_SCORE_HITS = {
+    "no-score-attr-other": (SimpleNamespace(id="e", payload={"data": _UNRELATED}), True),
+    "no-score-attr-same": (SimpleNamespace(id="e", payload={"data": _MIAMI_SPACED}), False),
+    "dict-score": ({"id": "e", "score": 0.99, "payload": {"data": _UNRELATED}}, False),
+    "dict-no-score-other": ({"id": "e", "payload": {"data": _UNRELATED}}, True),
+    "dict-no-score-same": ({"id": "e", "payload": {"data": _MIAMI_SPACED}}, False),
+    "nan-other": (SimpleNamespace(id="e", score=float("nan"), payload={"data": _UNRELATED}), True),
+    "nan-same": (SimpleNamespace(id="e", score=float("nan"), payload={"data": _MIAMI_SPACED}), False),
+    "string-other": (SimpleNamespace(id="e", score="0.99", payload={"data": _UNRELATED}), True),
+    "string-same": (SimpleNamespace(id="e", score="0.99", payload={"data": _MIAMI_SPACED}), False),
+    "bool-other": (SimpleNamespace(id="e", score=True, payload={"data": _UNRELATED}), True),
+    "inf-other": (SimpleNamespace(id="e", score=float("inf"), payload={"data": _UNRELATED}), True),
+    "payload-none": (SimpleNamespace(id="e", score=None, payload=None), True),
+}
+
+
+class TestNearDuplicateUnusableScore:
+    """A top hit with no usable score is treated as having no score: only the case-and-spacing
+    text match can make it a duplicate, and nothing raises."""
+
+    _memory_with_llm_facts = TestNearDuplicateGate._memory_with_llm_facts
+
+    @pytest.mark.parametrize("case", list(_UNUSABLE_SCORE_HITS))
+    @pytest.mark.parametrize("memory_cls", [Memory, AsyncMemory], ids=["sync", "async"])
+    @pytest.mark.asyncio
+    async def test_unusable_score(self, mocker, memory_cls, case):
+        hit, inserted = _UNUSABLE_SCORE_HITS[case]
+        memory = self._memory_with_llm_facts(mocker, [_MIAMI], memory_cls=memory_cls)
+        memory.vector_store.search.side_effect = [[], [hit]]
+
+        result = memory._add_to_vector_store(
+            [{"role": "user", "content": "I live in Miami"}], {"user_id": "u1"}, {"user_id": "u1"}, True
+        )
+        result = await result if hasattr(result, "__await__") else result
+
+        assert (len(result) == 1) is inserted
+        assert memory.vector_store.insert.called is inserted
+
+    def test_numpy_float_score_is_usable(self, mocker):
+        """Stores that return numpy scalars (e.g. FAISS) keep working: 0.99 as float32 is a duplicate."""
+        np = pytest.importorskip("numpy")
+        memory = self._memory_with_llm_facts(mocker, [_MIAMI])
+        memory.vector_store.search.side_effect = [[], [SimpleNamespace(id="e", score=np.float32(0.99), payload={})]]
+
+        result = memory._add_to_vector_store(
+            [{"role": "user", "content": "I live in Miami"}], {"user_id": "u1"}, {"user_id": "u1"}, True
+        )
+
+        assert result == []
+        memory.vector_store.insert.assert_not_called()
