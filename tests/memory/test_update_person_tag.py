@@ -1,11 +1,13 @@
-"""Fork contract: an update that changes a memory's text drops its `person` tag.
+"""Fork contract: update() rebuilds a memory's labels from the metadata it is given.
 
 The Memory Stack tags a memory with `person` once a reviewer approves that the text is
-about that person. The fork before v2.2.1 rebuilt an updated payload from the metadata
-`update()` was given, so a tag the caller did not re-supply was gone; upstream v2.2.1 merges
-the given metadata over the stored payload instead. These tests pin the old contract for
-`person` on v2.2.1, sync and async, through the public `update()` and `get()` over a
-dict-backed vector store (only providers are faked, never the code under test).
+about that person, and keeps other labels (`scope`, `audience`) beside it. The fork's live
+build (4e55f28c) rebuilds an updated payload from the metadata `update()` is given, so any
+label the caller leaves out is gone; only the memory's scope ids, `actor_id`, `role` and
+`created_at` carry over. Upstream v2.2.1 merges the given metadata over the stored payload
+instead (#5480). These tests pin the fork's rule on v2.2.1 for every label, `person`
+included, sync and async, through the public `update()` and `get()` over a dict-backed
+vector store (only providers are faked, never the code under test).
 """
 
 import asyncio
@@ -30,6 +32,17 @@ TAGGED_PAYLOAD = {
     "audience": "private",
     "person": "alice",
 }
+# Every key the fork carries over from the stored row when the given metadata leaves it out.
+CARRIED = {
+    "user_id": "default",
+    "agent_id": "agent-1",
+    "run_id": "run-1",
+    "actor_id": "reviewer",
+    "role": "user",
+    "created_at": "2026-10-01T00:00:00+00:00",
+}
+# Keys update() computes itself on every call.
+COMPUTED = {"data", "hash", "text_lemmatized", "updated_at"}
 
 
 class _Row:
@@ -88,7 +101,21 @@ def _row(store):
     return store.rows[ROW_ID]
 
 
-# ---- the contract ------------------------------------------------------------
+def _labels(row):
+    """The row's keys other than the carried and computed ones."""
+    return {k: v for k, v in row.items() if k not in CARRIED and k not in COMPUTED}
+
+
+@pytest.fixture
+def full_row(env):
+    """The tagged row with every carried key set, plus keys that must not be carried."""
+    _, store, _ = env
+    store.rows[ROW_ID].update(CARRIED)
+    store.rows[ROW_ID].update({"attributed_to": "user", "expiration_date": "2999-01-01", "tags": ["a", "b"]})
+    return env
+
+
+# ---- the contract: person ------------------------------------------------------------
 
 
 def test_text_only_update_drops_person(env):
@@ -97,8 +124,8 @@ def test_text_only_update_drops_person(env):
     row = _row(store)
     assert row["data"] == OTHER_TEXT
     assert "person" not in row
-    # Everything else v2.2.1 carries over stays: other custom keys, scope, creation time.
-    assert (row["scope"], row["audience"]) == ("health", "private")
+    # Fork rule: no metadata given means no labels kept; scope, actor and creation time stay.
+    assert "scope" not in row and "audience" not in row
     assert (row["user_id"], row["actor_id"]) == ("default", "reviewer")
     assert row["created_at"] == TAGGED_PAYLOAD["created_at"]
 
@@ -106,7 +133,7 @@ def test_text_only_update_drops_person(env):
 def test_text_only_update_drops_person_from_what_get_returns(env):
     _, _, call = env
     call("update", ROW_ID, text=OTHER_TEXT)
-    assert call("get", ROW_ID)["metadata"] == {"scope": "health", "audience": "private"}
+    assert call("get", ROW_ID).get("metadata") is None
 
 
 @pytest.mark.parametrize("person", ["alice", "carol"])
@@ -126,14 +153,13 @@ def test_text_update_with_metadata_and_no_person_drops_it(env):
     assert row["user_id"] == "default"
 
 
-def test_other_custom_keys_keep_v2_2_1_merge(env):
-    """Only `person` follows the old rebuild: a key the caller leaves out is still carried
-    over (upstream's TestPreserveCustomMetadata pins that) and a key it sends is written."""
+def test_other_custom_keys_follow_the_same_rebuild(env):
+    """No key is special: one the caller leaves out (`scope`) is dropped like `person`, and
+    one it sends is written as given."""
     _, store, call = env
     call("update", ROW_ID, text=OTHER_TEXT, metadata={"audience": "family", "reviewed": "yes"})
     row = _row(store)
-    assert (row["scope"], row["audience"], row["reviewed"]) == ("health", "family", "yes")
-    assert "person" not in row
+    assert _labels(row) == {"audience": "family", "reviewed": "yes"}
 
 
 def test_metadata_only_update_without_person_drops_it(env):
@@ -161,17 +187,23 @@ def test_same_text_with_metadata_without_person_drops_it(env):
     assert "person" not in _row(store)
 
 
-def test_same_text_and_no_metadata_keeps_person(env):
+def test_same_text_and_no_metadata_drops_person(env):
+    """The live fork rebuilds from `metadata or {}` whether or not the text changed."""
     _, store, call = env
     call("update", ROW_ID, text=TAGGED_TEXT)
-    assert _row(store)["person"] == "alice"
+    row = _row(store)
+    assert row["data"] == TAGGED_TEXT
+    assert _labels(row) == {}
 
 
-def test_expiration_only_update_keeps_person(env):
+def test_expiration_only_update_drops_person(env):
+    """update() turns `expiration_date=` into the metadata {"expiration_date": ...}; like any
+    other given metadata it replaces the labels, so the call keeps only that key."""
     _, store, call = env
     call("update", ROW_ID, expiration_date="2999-01-01")
     row = _row(store)
-    assert (row["person"], row["expiration_date"], row["data"]) == ("alice", "2999-01-01", TAGGED_TEXT)
+    assert row["data"] == TAGGED_TEXT
+    assert _labels(row) == {"expiration_date": "2999-01-01"}
 
 
 def test_expiration_with_metadata_without_person_drops_it(env):
@@ -191,12 +223,80 @@ def test_row_without_person_gets_none_added(env):
 
 def test_caller_metadata_is_not_mutated(env):
     _, _, call = env
-    metadata = {"scope": "health", "audience": "private"}
+    metadata = {"scope": "health", "audience": "private", "tags": ["a"]}
     call("update", ROW_ID, text=OTHER_TEXT, metadata=metadata)
-    assert metadata == {"scope": "health", "audience": "private"}
+    assert metadata == {"scope": "health", "audience": "private", "tags": ["a"]}
 
 
-# ---- inputs built to slip the stored tag through --------------------------------
+# ---- the contract: every label -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("text", [OTHER_TEXT, None], ids=["new-text", "no-text"])
+def test_label_left_out_of_metadata_is_dropped(env, text):
+    _, store, call = env
+    call("update", ROW_ID, text=text, metadata={"scope": "health", "person": "alice"})
+    row = _row(store)
+    assert "audience" not in row
+    assert _labels(row) == {"scope": "health", "person": "alice"}
+    assert call("get", ROW_ID)["metadata"] == {"scope": "health", "person": "alice"}
+
+
+def test_label_given_is_kept_exactly(env):
+    _, store, call = env
+    given = {"scope": "work", "audience": "family", "person": "carol", "tags": ["x", "y"], "extra": {"k": 1}}
+    call("update", ROW_ID, text=OTHER_TEXT, metadata=deepcopy(given))
+    row = _row(store)
+    assert _labels(row) == given
+    assert call("get", ROW_ID)["metadata"] == given
+
+
+@pytest.mark.parametrize("text", [OTHER_TEXT, TAGGED_TEXT], ids=["new-text", "same-text"])
+def test_text_only_update_keeps_only_the_carried_keys(full_row, text):
+    """No metadata: the row keeps exactly the scope ids, actor, role and creation time, plus
+    the keys update() computes. `attributed_to` and `expiration_date` are labels like any other."""
+    _, store, call = full_row
+    call("update", ROW_ID, text=text)
+    row = _row(store)
+    assert set(row) == set(CARRIED) | COMPUTED
+    assert {k: row[k] for k in CARRIED} == CARRIED
+    assert row["data"] == text
+
+
+@pytest.mark.parametrize("text", [OTHER_TEXT, None], ids=["new-text", "no-text"])
+def test_empty_metadata_behaves_like_no_metadata(full_row, text):
+    """The live fork builds the payload from `deepcopy(metadata) if metadata is not None else {}`:
+    `{}` and no metadata give the same row, with every label dropped."""
+    _, store, call = full_row
+    call("update", ROW_ID, text=text, metadata={})
+    row = _row(store)
+    assert set(row) == set(CARRIED) | COMPUTED
+    assert {k: row[k] for k in CARRIED} == CARRIED
+    assert row["data"] == (text or TAGGED_TEXT)
+
+
+def test_given_role_replaces_the_stored_one(full_row):
+    """`role` carries over only when the metadata leaves it out (live fork: `if "role" not in`)."""
+    _, store, call = full_row
+    call("update", ROW_ID, text=OTHER_TEXT, metadata={"role": "assistant"})
+    assert _row(store)["role"] == "assistant"
+
+
+def test_given_created_at_is_ignored(full_row):
+    _, store, call = full_row
+    call("update", ROW_ID, text=OTHER_TEXT, metadata={"created_at": "1999-01-01T00:00:00+00:00"})
+    assert _row(store)["created_at"] == CARRIED["created_at"]
+
+
+def test_given_identity_keys_are_ignored(full_row):
+    """v2.2.1 strips scope ids and actor_id from update() metadata (#4490); the stored ones stay."""
+    _, store, call = full_row
+    call("update", ROW_ID, text=OTHER_TEXT, metadata={"user_id": "x", "agent_id": "x", "run_id": "x", "actor_id": "x"})
+    row = _row(store)
+    assert {k: row[k] for k in CARRIED} == CARRIED
+    assert _labels(row) == {}
+
+
+# ---- inputs built to slip a stored label through --------------------------------------------
 
 
 @pytest.mark.parametrize("key", ["Person", " person ", "person ", "PERSON"])
@@ -210,6 +310,15 @@ def test_lookalike_key_is_not_a_reapproval(env, key):
     assert row[key] == "alice"
 
 
+@pytest.mark.parametrize("key", ["Audience", "AUDIENCE", " audience", "audience "])
+def test_lookalike_label_key_does_not_keep_the_stored_label(env, key):
+    _, store, call = env
+    call("update", ROW_ID, metadata={key: "private"})
+    row = _row(store)
+    assert "audience" not in row
+    assert _labels(row) == {key: "private"}
+
+
 @pytest.mark.parametrize("value", ["", None])
 def test_empty_or_null_person_replaces_the_stored_tag(env, value):
     """The caller's own `person` value is written as given (the old fork did the same); the
@@ -217,6 +326,15 @@ def test_empty_or_null_person_replaces_the_stored_tag(env, value):
     _, store, call = env
     call("update", ROW_ID, text=OTHER_TEXT, metadata={"scope": "health", "person": value})
     assert _row(store)["person"] == value
+
+
+@pytest.mark.parametrize("value", ["", None])
+def test_empty_or_null_label_is_written_as_given(env, value):
+    """The live fork deep-copies the given metadata as is: a null or empty label is stored as
+    that value, never as the stored "private"."""
+    _, store, call = env
+    call("update", ROW_ID, metadata={"audience": value})
+    assert _labels(_row(store)) == {"audience": value}
 
 
 def test_deprecated_data_alias_drops_person(env):
@@ -232,7 +350,7 @@ def test_whitespace_only_text_change_drops_person(env):
 
 
 def test_update_writes_one_payload_and_inserts_nothing(env):
-    """No second write could put the tag back after it is dropped."""
+    """No second write could put a label back after it is dropped."""
     _, store, call = env
     call("update", ROW_ID, text=OTHER_TEXT)
     assert store.writes == [("update", ROW_ID)]

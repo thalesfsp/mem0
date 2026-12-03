@@ -222,26 +222,26 @@ def _strip_identity_keys(
     return clean
 
 
-# Fork (thalesfsp/mem0): `person` names whom a memory's text is about and was approved for
-# that text only. Before v2.2.1 the fork rebuilt an updated payload from the metadata update()
-# was given, so a `person` the caller left out was dropped; v2.2.1 merges that metadata over
-# the stored payload (#5480), which would carry the tag onto new text. Only `person` keeps
-# the old rule: upstream's tests pin the merge for every other key.
-_PERSON_KEY = "person"
+# Fork (thalesfsp/mem0): update() rebuilds a memory's custom metadata from the metadata it is
+# given, as the fork's live build (4e55f28c) does, so a key the caller leaves out is dropped
+# (a `person` tag approved for the old text included). Only these keys carry over from the
+# stored row when the given metadata leaves them out; update() sets `created_at` from the
+# stored row itself. Upstream v2.2.1 merges the given metadata over the stored payload (#5480).
+_UPDATE_CARRIED_KEYS = ("user_id", "agent_id", "run_id", "actor_id", "role")
 
 
-def _keeps_stored_person(metadata: Optional[Dict[str, Any]], text_changed: bool) -> bool:
-    """Whether an update carries the stored `person` tag over; the caller pops it otherwise.
+def _rebuild_update_payload(metadata: Optional[Dict[str, Any]], existing_payload: Dict[str, Any]) -> Dict[str, Any]:
+    """The payload an update writes, before update() sets its text and timestamp fields.
 
-    It stays when the caller re-supplies `person` (the merge then writes the caller's value),
-    or when the update neither changes the text nor restates custom metadata: no metadata at
-    all, or only the ``{"expiration_date": ...}`` that update() builds for that argument.
+    It is a copy of the given metadata (identity keys stripped, as upstream does), plus each
+    `_UPDATE_CARRIED_KEYS` key the metadata does not set, from the stored row. No metadata and
+    ``{}`` give the same result: every custom key is dropped.
     """
-    if metadata is not None and _PERSON_KEY in metadata:
-        return True
-    if text_changed:
-        return False
-    return metadata is None or set(metadata) == {"expiration_date"}
+    payload = deepcopy(_strip_identity_keys(metadata, existing_payload)) if metadata is not None else {}
+    for key in _UPDATE_CARRIED_KEYS:
+        if key not in payload and key in existing_payload:
+            payload[key] = existing_payload[key]
+    return payload
 
 
 def _reject_top_level_entity_params(kwargs: Dict[str, Any], method_name: str) -> None:
@@ -1936,10 +1936,13 @@ class Memory(MemoryBase):
         Args:
             memory_id (str): ID of the memory to update.
             text (str, optional): New content to update the memory with.
-            metadata (dict, optional): Metadata to update with the memory. Defaults to None.
-                ``user_id``/``agent_id``/``run_id``/``actor_id`` are ignored here - they are
-                immutable after creation.
+            metadata (dict, optional): The memory's custom metadata after the update. Defaults to None.
+                A key left out is dropped, and no metadata (or ``{}``) drops them all; only
+                ``user_id``/``agent_id``/``run_id``/``actor_id``/``role`` and ``created_at``
+                carry over (fork rule). ``user_id``/``agent_id``/``run_id``/``actor_id`` are
+                ignored here - they are immutable after creation.
             expiration_date (Any, optional): Date in YYYY-MM-DD format, or None to clear it.
+                Stored like a metadata key, so an update that does not pass it clears it.
             data (str, optional): Deprecated alias for ``text``. Will be removed in the next
                 major release; use ``text`` instead.
 
@@ -2165,11 +2168,7 @@ class Memory(MemoryBase):
             raise ValueError(f"Memory with id {memory_id} does not have text content to update")
         text_changed = data != prev_value
 
-        new_metadata = deepcopy(existing_memory.payload)
-        if metadata is not None:
-            new_metadata.update(_strip_identity_keys(metadata, existing_memory.payload))
-        if not _keeps_stored_person(metadata, text_changed):
-            new_metadata.pop(_PERSON_KEY, None)
+        new_metadata = _rebuild_update_payload(metadata, existing_memory.payload)
 
         new_metadata["data"] = data
         new_metadata["hash"] = hashlib.md5(data.encode()).hexdigest()
@@ -3632,10 +3631,13 @@ class AsyncMemory(MemoryBase):
         Args:
             memory_id (str): ID of the memory to update.
             text (str, optional): New content to update the memory with.
-            metadata (dict, optional): Metadata to update with the memory. Defaults to None.
-                ``user_id``/``agent_id``/``run_id``/``actor_id`` are ignored here - they are
-                immutable after creation.
+            metadata (dict, optional): The memory's custom metadata after the update. Defaults to None.
+                A key left out is dropped, and no metadata (or ``{}``) drops them all; only
+                ``user_id``/``agent_id``/``run_id``/``actor_id``/``role`` and ``created_at``
+                carry over (fork rule). ``user_id``/``agent_id``/``run_id``/``actor_id`` are
+                ignored here - they are immutable after creation.
             expiration_date (Any, optional): Date in YYYY-MM-DD format, or None to clear it.
+                Stored like a metadata key, so an update that does not pass it clears it.
             data (str, optional): Deprecated alias for ``text``. Will be removed in the next
                 major release; use ``text`` instead.
 
@@ -3901,11 +3903,7 @@ class AsyncMemory(MemoryBase):
             raise ValueError(f"Memory with id {memory_id} does not have text content to update")
         text_changed = data != prev_value
 
-        new_metadata = deepcopy(existing_memory.payload)
-        if metadata is not None:
-            new_metadata.update(_strip_identity_keys(metadata, existing_memory.payload))
-        if not _keeps_stored_person(metadata, text_changed):
-            new_metadata.pop(_PERSON_KEY, None)
+        new_metadata = _rebuild_update_payload(metadata, existing_memory.payload)
 
         new_metadata["data"] = data
         new_metadata["hash"] = hashlib.md5(data.encode()).hexdigest()

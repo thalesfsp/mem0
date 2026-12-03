@@ -1,35 +1,44 @@
-# An update that changes a memory's text drops its `person` tag (fork, on v2.2.1)
+# update() rebuilds a memory's labels from the metadata it is given (fork, on v2.2.1)
 
 The Memory Stack's mem0-server tags a memory with `person` once a reviewer approves that the
-text is about that person. Its PATCH drops the tag from the metadata it passes to `update()`
-when the text changes, and relies on `update()` writing what it is given.
+text is about that person, beside labels such as `scope` and `audience`. Its PATCH merges the
+caller's change over the stored labels itself (dropping `person` when the text changes, and any
+key the caller sets to null), then passes the result to `update()` and relies on `update()`
+writing exactly that.
 
 ## Diagnosis
 
-1. Fork `4e55f28c` `_update_memory` rebuilt the payload from the metadata `update()` was given (`deepcopy(metadata)` or `{}`), re-adding only session keys, so a `person` the caller left out was gone.
-2. v2.2.1 (#5480, `4d949022`) starts from `deepcopy(existing_memory.payload)` and merges the given metadata over it, so every stored key, `person` included, survives any update.
-3. mem0-server's drop is therefore a no-op on v2.2.1: that is why T19b-real and T19c fail (the previous lane's diagnosis holds).
-4. The rebuild cannot return for every key: `tests/test_memory.py::TestPreserveCustomMetadata::test_update_with_new_metadata_overrides_existing` pins the merge for the same call shape (text changed, partial metadata, omitted key kept), and `update()` is `_update_memory`'s only caller.
-5. So the fork restores the old rule for `person` alone, in `_update_memory` (sync and async).
+1. Fork `4e55f28c` (the live install) `_update_memory` builds the payload from `deepcopy(metadata)` or `{}`, then re-adds only `user_id`/`agent_id`/`run_id`/`role` (when the metadata leaves them out), `actor_id` (always from the stored row) and `created_at`. Every other stored key is gone unless the caller sent it.
+2. v2.2.1 (#5480, `4d949022`) starts from `deepcopy(existing_memory.payload)` and merges the given metadata over it, so every stored key survives any update.
+3. mem0-server's drops are therefore no-ops on v2.2.1: T19b-real and T19c fail, and a PATCH of `{"audience": null}` leaves `audience` on the row.
+4. The fork owner chose on 3 Dec 2026 to keep the live rule for every key ("Keep today's behaviour"), over keeping upstream's merge. An earlier commit on this branch restored it for `person` alone; this replaces that special case.
 
-## Rule (`_keeps_stored_person`)
+## Rule (`_rebuild_update_payload`)
 
-The stored `person` survives an update only when the call re-supplies `person` (its value is
-written as given), or when the call neither changes the text nor restates custom metadata (no
-metadata, or only the `{"expiration_date": ...}` that `update()` builds for that argument).
+The stored row after an update is: the given metadata (identity keys stripped, as v2.2.1 does),
+plus `user_id`, `agent_id`, `run_id`, `actor_id`, `role` from the stored row when the metadata
+does not set them, plus `data`, `hash`, `text_lemmatized`, `updated_at` computed and
+`created_at` from the stored row. Sync and async.
 
-| Call | Stored `person` |
+| Call | Stored labels afterwards |
 |---|---|
-| new text, no metadata | dropped |
-| new text, metadata with `person` | the caller's value |
-| new text, metadata without `person` | dropped |
-| same or no text, metadata without `person` | dropped (old fork rebuilt from it) |
-| same text, no metadata; expiration date only | kept |
+| new or same text, no metadata | none (only the carried keys) |
+| any text, `metadata={}` | none, same as no metadata (live: `deepcopy({})`) |
+| any text, metadata with some labels | exactly those labels, as given (null and `""` included) |
+| `expiration_date=` only | `expiration_date` only: update() turns it into that metadata |
 
-Every other key keeps v2.2.1's merge. The near-duplicate insert gate is untouched.
+Differences from the live build, both kept from v2.2.1 on purpose:
+
+- `user_id`/`agent_id`/`run_id`/`actor_id` in the given metadata are ignored (#4490, #6277); live lets the first three re-scope a memory. mem0-server rejects those keys with 422 before it calls `update()`.
+- `expiration_date` exists only on v2.2.1; it is treated as a label, so an update that does not pass it clears it.
+
+Upstream's `tests/test_memory.py::TestPreserveCustomMetadata` pins the merge; its three tests
+that assert a left-out key survives are rewritten to assert the fork's rule. The near-duplicate
+insert gate is untouched.
 
 ## Files
 
 - `mem0/memory/main.py`
 - `tests/memory/test_update_person_tag.py`
+- `tests/test_memory.py`
 - `docs/plans/mem0-person-tag/PLAN.md`

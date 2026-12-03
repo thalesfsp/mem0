@@ -1339,9 +1339,10 @@ class TestPreserveCustomMetadata:
 
         call_args = mock_vector_store.update.call_args
         payload = call_args.kwargs.get("payload") or call_args[1].get("payload")
-        assert payload["category"] == "hobbies"
-        assert payload["priority"] == "high"
-        assert payload["source"] == "chat"
+        # Fork contract (4e55f28c): update() rebuilds custom metadata from the given metadata; none given drops all.
+        assert "category" not in payload
+        assert "priority" not in payload
+        assert "source" not in payload
         assert payload["data"] == "I love playing tennis and swimming"
         assert payload["user_id"] == "user_1"
 
@@ -1378,7 +1379,8 @@ class TestPreserveCustomMetadata:
 
         call_args = mock_vector_store.update.call_args
         payload = call_args.kwargs.get("payload") or call_args[1].get("payload")
-        assert payload["category"] == "hobbies"
+        # Fork contract (4e55f28c): update() rebuilds custom metadata from the given metadata; a key left out drops.
+        assert "category" not in payload
         assert payload["priority"] == "low"
         assert payload["new_field"] == "value"
         assert payload["data"] == "Updated text"
@@ -1448,8 +1450,9 @@ class TestPreserveCustomMetadata:
 
         call_args = mock_vector_store.update.call_args
         payload = call_args.kwargs.get("payload") or call_args[1].get("payload")
-        assert payload["category"] == "hobbies"
-        assert payload["source"] == "chat"
+        # Fork contract (4e55f28c): update() rebuilds custom metadata from the given metadata; none given drops all.
+        assert "category" not in payload
+        assert "source" not in payload
         assert payload["data"] == "I love swimming"
         assert payload["user_id"] == "user_1"
 
