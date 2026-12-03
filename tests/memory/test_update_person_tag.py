@@ -7,10 +7,12 @@ label the caller leaves out is gone; only the memory's scope ids, `actor_id`, `r
 `created_at` carry over. Upstream v2.2.1 merges the given metadata over the stored payload
 instead (#5480). These tests pin the fork's rule on v2.2.1 for every label, `person`
 included, sync and async, through the public `update()` and `get()` over a dict-backed
-vector store (only providers are faked, never the code under test).
+vector store (only providers are faked, never the code under test). `expiration_date` (v2.2.1
+only) is not a label: it changes only when the call names it.
 """
 
 import asyncio
+import hashlib
 from copy import deepcopy
 
 import pytest
@@ -196,16 +198,6 @@ def test_same_text_and_no_metadata_drops_person(env):
     assert _labels(row) == {}
 
 
-def test_expiration_only_update_drops_person(env):
-    """update() turns `expiration_date=` into the metadata {"expiration_date": ...}; like any
-    other given metadata it replaces the labels, so the call keeps only that key."""
-    _, store, call = env
-    call("update", ROW_ID, expiration_date="2999-01-01")
-    row = _row(store)
-    assert row["data"] == TAGGED_TEXT
-    assert _labels(row) == {"expiration_date": "2999-01-01"}
-
-
 def test_expiration_with_metadata_without_person_drops_it(env):
     _, store, call = env
     call("update", ROW_ID, metadata={"scope": "health"}, expiration_date="2999-01-01")
@@ -252,25 +244,33 @@ def test_label_given_is_kept_exactly(env):
 
 @pytest.mark.parametrize("text", [OTHER_TEXT, TAGGED_TEXT], ids=["new-text", "same-text"])
 def test_text_only_update_keeps_only_the_carried_keys(full_row, text):
-    """No metadata: the row keeps exactly the scope ids, actor, role and creation time, plus
-    the keys update() computes. `attributed_to` and `expiration_date` are labels like any other."""
+    """No metadata: the row keeps exactly the scope ids, actor, role, creation time and the
+    stored expiration date (not a label), plus the keys update() computes. `attributed_to` is a
+    label like any other."""
     _, store, call = full_row
     call("update", ROW_ID, text=text)
     row = _row(store)
-    assert set(row) == set(CARRIED) | COMPUTED
+    assert set(row) == set(CARRIED) | COMPUTED | {"expiration_date"}
     assert {k: row[k] for k in CARRIED} == CARRIED
+    assert row["expiration_date"] == "2999-01-01"
     assert row["data"] == text
 
 
-@pytest.mark.parametrize("text", [OTHER_TEXT, None], ids=["new-text", "no-text"])
-def test_empty_metadata_behaves_like_no_metadata(full_row, text):
+@pytest.mark.parametrize(
+    "text, metadata",
+    [(OTHER_TEXT, None), (OTHER_TEXT, {}), (TAGGED_TEXT, None), (TAGGED_TEXT, {}), (None, {})],
+    ids=["new-text-none", "new-text-empty", "same-text-none", "same-text-empty", "no-text-empty"],
+)
+def test_empty_metadata_behaves_like_no_metadata(full_row, text, metadata):
     """The live fork builds the payload from `deepcopy(metadata) if metadata is not None else {}`:
-    `{}` and no metadata give the same row, with every label dropped."""
+    `None` and `{}` give the same row, with every label dropped and the carried keys and stored
+    expiration date kept. (`None` with no text is not an update: it raises.)"""
     _, store, call = full_row
-    call("update", ROW_ID, text=text, metadata={})
+    call("update", ROW_ID, text=text, metadata=metadata)
     row = _row(store)
-    assert set(row) == set(CARRIED) | COMPUTED
+    assert set(row) == set(CARRIED) | COMPUTED | {"expiration_date"}
     assert {k: row[k] for k in CARRIED} == CARRIED
+    assert row["expiration_date"] == "2999-01-01"
     assert row["data"] == (text or TAGGED_TEXT)
 
 
@@ -293,7 +293,7 @@ def test_given_identity_keys_are_ignored(full_row):
     call("update", ROW_ID, text=OTHER_TEXT, metadata={"user_id": "x", "agent_id": "x", "run_id": "x", "actor_id": "x"})
     row = _row(store)
     assert {k: row[k] for k in CARRIED} == CARRIED
-    assert _labels(row) == {}
+    assert _labels(row) == {"expiration_date": "2999-01-01"}  # not a label: the stored date stays
 
 
 # ---- inputs built to slip a stored label through --------------------------------------------
@@ -338,9 +338,14 @@ def test_empty_or_null_label_is_written_as_given(env, value):
 
 
 def test_deprecated_data_alias_drops_person(env):
+    """The alias stores the text it was given (and its hash), and that text change drops `person`."""
     _, store, call = env
     call("update", ROW_ID, data=OTHER_TEXT)
-    assert "person" not in _row(store)
+    row = _row(store)
+    assert row["data"] == OTHER_TEXT
+    assert row["hash"] == hashlib.md5(OTHER_TEXT.encode()).hexdigest()
+    assert "person" not in row
+    assert call("get", ROW_ID)["memory"] == OTHER_TEXT
 
 
 def test_whitespace_only_text_change_drops_person(env):
@@ -354,3 +359,115 @@ def test_update_writes_one_payload_and_inserts_nothing(env):
     _, store, call = env
     call("update", ROW_ID, text=OTHER_TEXT)
     assert store.writes == [("update", ROW_ID)]
+
+
+# ---- the contract: the expiration date is not a label -------------------------------------
+#
+# A text-only update keeps a stored expiration date; `update(expiration_date=X)` alone changes
+# only the date and leaves text and every label as they were; `update(expiration_date=None)`
+# clears only the date; a metadata update that does not mention the date keeps it.
+
+STORED_DATE = "2027-01-01"
+NEW_DATE = "2028-01-01"
+STORED_LABELS = {"scope": "health", "audience": "private", "person": "alice"}
+
+
+@pytest.fixture
+def dated_row(env):
+    """The tagged row (person, scope, audience) with an expiration date."""
+    _, store, _ = env
+    store.rows[ROW_ID]["expiration_date"] = STORED_DATE
+    return env
+
+
+def _without(row, *keys):
+    return {k: v for k, v in row.items() if k not in keys}
+
+
+@pytest.mark.parametrize("text", [OTHER_TEXT, TAGGED_TEXT], ids=["new-text", "same-text"])
+def test_text_only_update_keeps_the_stored_expiration_date(dated_row, text):
+    _, store, call = dated_row
+    call("update", ROW_ID, text=text)
+    row = _row(store)
+    assert row["data"] == text
+    assert _labels(row) == {"expiration_date": STORED_DATE}
+    assert call("get", ROW_ID)["expiration_date"] == STORED_DATE
+
+
+def test_text_only_update_adds_no_expiration_date_to_a_row_without_one(env):
+    _, store, call = env
+    call("update", ROW_ID, text=OTHER_TEXT)
+    assert "expiration_date" not in _row(store)
+
+
+def test_expiration_only_update_changes_only_the_date(dated_row):
+    _, store, call = dated_row
+    before = deepcopy(_row(store))
+    call("update", ROW_ID, expiration_date=NEW_DATE)
+    row = _row(store)
+    assert row["expiration_date"] == NEW_DATE
+    assert row["data"] == TAGGED_TEXT
+    assert _labels(row) == {**STORED_LABELS, "expiration_date": NEW_DATE}
+    # Everything but the date and the keys update() recomputes is byte-for-byte the stored row.
+    assert _without(row, "expiration_date", "hash", "updated_at") == _without(
+        before, "expiration_date", "hash", "updated_at"
+    )
+    assert call("get", ROW_ID)["metadata"] == STORED_LABELS
+
+
+def test_expiration_none_clears_only_the_date(dated_row):
+    _, store, call = dated_row
+    call("update", ROW_ID, expiration_date=None)
+    row = _row(store)
+    assert row["expiration_date"] is None
+    assert row["data"] == TAGGED_TEXT
+    assert _without(_labels(row), "expiration_date") == STORED_LABELS
+
+
+@pytest.mark.parametrize("text", [OTHER_TEXT, TAGGED_TEXT, None], ids=["new-text", "same-text", "no-text"])
+def test_metadata_update_without_the_date_keeps_it(dated_row, text):
+    _, store, call = dated_row
+    call("update", ROW_ID, text=text, metadata={"scope": "work"})
+    assert _labels(_row(store)) == {"scope": "work", "expiration_date": STORED_DATE}
+
+
+def test_text_and_date_update_drops_the_labels_and_sets_the_date(dated_row):
+    """The date is set; the labels follow the text-only rule (no metadata, none kept)."""
+    _, store, call = dated_row
+    call("update", ROW_ID, text=OTHER_TEXT, expiration_date=NEW_DATE)
+    assert _labels(_row(store)) == {"expiration_date": NEW_DATE}
+
+
+# ---- inputs built to lose or wrongly keep the date ------------------------------------------
+
+
+@pytest.mark.parametrize("value", [NEW_DATE, None])
+def test_date_given_inside_metadata_replaces_the_stored_one(dated_row, value):
+    """Metadata that names the date sets it (null clears it), like any key it names."""
+    _, store, call = dated_row
+    call("update", ROW_ID, metadata={"scope": "health", "expiration_date": value})
+    assert _labels(_row(store)) == {"scope": "health", "expiration_date": value}
+
+
+def test_date_parameter_wins_over_the_metadata_key(dated_row):
+    _, store, call = dated_row
+    call("update", ROW_ID, metadata={"expiration_date": "2030-01-01"}, expiration_date=NEW_DATE)
+    assert _row(store)["expiration_date"] == NEW_DATE
+
+
+@pytest.mark.parametrize("key", ["Expiration_Date", "expiration_date ", "expirationDate"])
+def test_lookalike_date_key_keeps_the_stored_date(dated_row, key):
+    _, store, call = dated_row
+    call("update", ROW_ID, metadata={key: NEW_DATE})
+    assert _labels(_row(store)) == {key: NEW_DATE, "expiration_date": STORED_DATE}
+
+
+@pytest.mark.parametrize("bad", ["2028-13-45", "tomorrow", "", 20280101])
+@pytest.mark.parametrize("text", [None, OTHER_TEXT], ids=["date-only", "with-text"])
+def test_invalid_date_writes_nothing(dated_row, bad, text):
+    _, store, call = dated_row
+    before = deepcopy(_row(store))
+    with pytest.raises(ValueError, match="expiration_date"):
+        call("update", ROW_ID, text=text, expiration_date=bad)
+    assert store.writes == []
+    assert _row(store) == before

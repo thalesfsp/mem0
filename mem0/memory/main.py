@@ -227,7 +227,8 @@ def _strip_identity_keys(
 # (a `person` tag approved for the old text included). Only these keys carry over from the
 # stored row when the given metadata leaves them out; update() sets `created_at` from the
 # stored row itself. Upstream v2.2.1 merges the given metadata over the stored payload (#5480).
-_UPDATE_CARRIED_KEYS = ("user_id", "agent_id", "run_id", "actor_id", "role")
+# `expiration_date` is not a label: it changes only when the call names it.
+_UPDATE_CARRIED_KEYS = ("user_id", "agent_id", "run_id", "actor_id", "role", "expiration_date")
 
 
 def _rebuild_update_payload(metadata: Optional[Dict[str, Any]], existing_payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -235,7 +236,7 @@ def _rebuild_update_payload(metadata: Optional[Dict[str, Any]], existing_payload
 
     It is a copy of the given metadata (identity keys stripped, as upstream does), plus each
     `_UPDATE_CARRIED_KEYS` key the metadata does not set, from the stored row. No metadata and
-    ``{}`` give the same result: every custom key is dropped.
+    ``{}`` give the same result: every custom key is dropped, the stored expiration date kept.
     """
     payload = deepcopy(_strip_identity_keys(metadata, existing_payload)) if metadata is not None else {}
     for key in _UPDATE_CARRIED_KEYS:
@@ -1938,11 +1939,11 @@ class Memory(MemoryBase):
             text (str, optional): New content to update the memory with.
             metadata (dict, optional): The memory's custom metadata after the update. Defaults to None.
                 A key left out is dropped, and no metadata (or ``{}``) drops them all; only
-                ``user_id``/``agent_id``/``run_id``/``actor_id``/``role`` and ``created_at``
-                carry over (fork rule). ``user_id``/``agent_id``/``run_id``/``actor_id`` are
-                ignored here - they are immutable after creation.
+                ``user_id``/``agent_id``/``run_id``/``actor_id``/``role``, ``created_at`` and
+                ``expiration_date`` carry over (fork rule). ``user_id``/``agent_id``/``run_id``/
+                ``actor_id`` are ignored here - they are immutable after creation.
             expiration_date (Any, optional): Date in YYYY-MM-DD format, or None to clear it.
-                Stored like a metadata key, so an update that does not pass it clears it.
+                Not a label: left out, the stored date stays. Given alone, only the date changes.
             data (str, optional): Deprecated alias for ``text``. Will be removed in the next
                 major release; use ``text`` instead.
 
@@ -1967,15 +1968,15 @@ class Memory(MemoryBase):
             raise ValueError("At least one of text, metadata, or expiration_date must be provided.")
 
         update_metadata = deepcopy(metadata) if metadata is not None else None
+        date_kwargs = {}
         if expiration_date is not _UNSET:
-            update_metadata = update_metadata or {}
-            update_metadata["expiration_date"] = _normalize_expiration_date(expiration_date)
+            date_kwargs["expiration_date"] = _normalize_expiration_date(expiration_date)
 
         existing_embeddings = {}
         if text is not None:
             existing_embeddings[text] = self.embedding_model.embed(text, "update")
 
-        self._update_memory(memory_id, text, existing_embeddings, update_metadata)
+        self._update_memory(memory_id, text, existing_embeddings, update_metadata, **date_kwargs)
         display_first_run_notice(self, "sync", "update")
         return {"message": "Memory updated successfully!"}
 
@@ -2148,7 +2149,7 @@ class Memory(MemoryBase):
 
         return result
 
-    def _update_memory(self, memory_id, data, existing_embeddings, metadata=None):
+    def _update_memory(self, memory_id, data, existing_embeddings, metadata=None, expiration_date=_UNSET):
         logger.info(f"Updating memory with {data=}")
 
         try:
@@ -2162,13 +2163,19 @@ class Memory(MemoryBase):
             raise ValueError(f"Memory with id {memory_id} not found. Please provide a valid 'memory_id'")
 
         prev_value = existing_memory.payload.get("data")
+        labels_unchanged = data is None and metadata is None  # only the expiration date was given
         if data is None:
             data = prev_value
         if not isinstance(data, str):
             raise ValueError(f"Memory with id {memory_id} does not have text content to update")
         text_changed = data != prev_value
 
-        new_metadata = _rebuild_update_payload(metadata, existing_memory.payload)
+        if labels_unchanged:
+            new_metadata = deepcopy(existing_memory.payload)
+        else:
+            new_metadata = _rebuild_update_payload(metadata, existing_memory.payload)
+        if expiration_date is not _UNSET:
+            new_metadata["expiration_date"] = expiration_date
 
         new_metadata["data"] = data
         new_metadata["hash"] = hashlib.md5(data.encode()).hexdigest()
@@ -3633,11 +3640,11 @@ class AsyncMemory(MemoryBase):
             text (str, optional): New content to update the memory with.
             metadata (dict, optional): The memory's custom metadata after the update. Defaults to None.
                 A key left out is dropped, and no metadata (or ``{}``) drops them all; only
-                ``user_id``/``agent_id``/``run_id``/``actor_id``/``role`` and ``created_at``
-                carry over (fork rule). ``user_id``/``agent_id``/``run_id``/``actor_id`` are
-                ignored here - they are immutable after creation.
+                ``user_id``/``agent_id``/``run_id``/``actor_id``/``role``, ``created_at`` and
+                ``expiration_date`` carry over (fork rule). ``user_id``/``agent_id``/``run_id``/
+                ``actor_id`` are ignored here - they are immutable after creation.
             expiration_date (Any, optional): Date in YYYY-MM-DD format, or None to clear it.
-                Stored like a metadata key, so an update that does not pass it clears it.
+                Not a label: left out, the stored date stays. Given alone, only the date changes.
             data (str, optional): Deprecated alias for ``text``. Will be removed in the next
                 major release; use ``text`` instead.
 
@@ -3662,16 +3669,16 @@ class AsyncMemory(MemoryBase):
             raise ValueError("At least one of text, metadata, or expiration_date must be provided.")
 
         update_metadata = deepcopy(metadata) if metadata is not None else None
+        date_kwargs = {}
         if expiration_date is not _UNSET:
-            update_metadata = update_metadata or {}
-            update_metadata["expiration_date"] = _normalize_expiration_date(expiration_date)
+            date_kwargs["expiration_date"] = _normalize_expiration_date(expiration_date)
 
         existing_embeddings = {}
         if text is not None:
             embeddings = await asyncio.to_thread(self.embedding_model.embed, text, "update")
             existing_embeddings[text] = embeddings
 
-        await self._update_memory(memory_id, text, existing_embeddings, update_metadata)
+        await self._update_memory(memory_id, text, existing_embeddings, update_metadata, **date_kwargs)
         await display_first_run_notice_async(self, "async", "update")
         return {"message": "Memory updated successfully!"}
 
@@ -3883,7 +3890,7 @@ class AsyncMemory(MemoryBase):
 
         return result
 
-    async def _update_memory(self, memory_id, data, existing_embeddings, metadata=None):
+    async def _update_memory(self, memory_id, data, existing_embeddings, metadata=None, expiration_date=_UNSET):
         logger.info(f"Updating memory with {data=}")
 
         try:
@@ -3897,13 +3904,19 @@ class AsyncMemory(MemoryBase):
             raise ValueError(f"Memory with id {memory_id} not found. Please provide a valid 'memory_id'")
 
         prev_value = existing_memory.payload.get("data")
+        labels_unchanged = data is None and metadata is None  # only the expiration date was given
         if data is None:
             data = prev_value
         if not isinstance(data, str):
             raise ValueError(f"Memory with id {memory_id} does not have text content to update")
         text_changed = data != prev_value
 
-        new_metadata = _rebuild_update_payload(metadata, existing_memory.payload)
+        if labels_unchanged:
+            new_metadata = deepcopy(existing_memory.payload)
+        else:
+            new_metadata = _rebuild_update_payload(metadata, existing_memory.payload)
+        if expiration_date is not _UNSET:
+            new_metadata["expiration_date"] = expiration_date
 
         new_metadata["data"] = data
         new_metadata["hash"] = hashlib.md5(data.encode()).hexdigest()
